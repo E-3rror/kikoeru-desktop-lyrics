@@ -4,6 +4,7 @@
 // @version      2.0.0
 // @description  将 Kikoeru 播放器状态和歌词旁路同步到独立 Electron 桌面歌词
 // @match        http://127.0.0.1:8888/*
+// @match        http://127.0.0.1:8889/*
 // @grant        GM_registerMenuCommand
 // @grant        GM_xmlhttpRequest
 // @grant        unsafeWindow
@@ -67,6 +68,9 @@
   var heartbeatTimer = null
   var syncTimer = null
   var pendingFetch = new Map()
+  var workTitle = ""
+  var workTitleId = 0
+  var workTitleRequest = null
 
   function bridgeRequest(path, body) {
     if (!config || !config.url)
@@ -167,6 +171,40 @@
       trackIndex: track.trackIndex || track.index || 0,
     }
   }
+  function getPageWorkId() {
+    var match = location.pathname.match(/^\/work\/([^/]+)/)
+    return match ? decodeURIComponent(match[1]) : ""
+  }
+  function currentTitle() {
+    return workTitle || document.title
+  }
+  function refreshWorkTitle() {
+    var track = getTrack()
+    var id = getPageWorkId() || (track.workId ? String(track.workId) : "")
+    if (workTitleId !== id) workTitle = ""
+    if (!id || (workTitleId === id && workTitle)) return Promise.resolve()
+    if (workTitleRequest && workTitleRequest.id === id)
+      return workTitleRequest.promise
+
+    workTitleId = id
+    var promise = pageFetchJson("/api/work/" + encodeURIComponent(id))
+      .then(function (work) {
+        if (workTitleId !== id || !work || !work.title) return
+        workTitle = String(work.title)
+        pushState(true)
+        post("/source", {
+          title: currentTitle(),
+          workTitle: getTrack().subtitle,
+        })
+      })
+      .catch(function () {})
+      .then(function () {
+        if (workTitleRequest && workTitleRequest.id === id)
+          workTitleRequest = null
+      })
+    workTitleRequest = { id: id, promise: promise }
+    return promise
+  }
   function findAudioElement() {
     var elements = Array.prototype.slice.call(
       document.querySelectorAll("audio,video"),
@@ -227,7 +265,7 @@
       track: track,
       workId: track.workId,
       trackIndex: track.trackIndex,
-      title: document.title,
+      title: currentTitle(),
       lyricOffsetSeconds:
         Number(
           findValue(storeState(), ["lyricOffsetSeconds", "lyricOffset"], 0),
@@ -453,7 +491,8 @@
         encodeURIComponent(config.secret || ""),
     )
     eventSource.onopen = function () {
-      post("/source", { title: document.title, workTitle: getTrack().subtitle })
+      refreshWorkTitle()
+      post("/source", { title: currentTitle(), workTitle: getTrack().subtitle })
       pushState(true)
       pushLines(getLinesFromStore())
     }
@@ -490,11 +529,12 @@
   }
   setInterval(function () {
     observeAudio()
+    refreshWorkTitle()
     pushState(false)
     pushLines(getLinesFromStore())
   }, 250)
   heartbeatTimer = setInterval(function () {
-    post("/source", { title: document.title, workTitle: getTrack().subtitle })
+    post("/source", { title: currentTitle(), workTitle: getTrack().subtitle })
   }, 5000)
   syncTimer = setInterval(function () {
     if (audio && !audio.paused)

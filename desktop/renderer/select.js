@@ -423,6 +423,14 @@
     renderList();
   }
 
+  /** 主进程已按窗口归属路由; 再按 sourceId 校一次, 防御交错. 旧版脚本不带 sourceId 时放行 */
+  function fromOwnSource(payload) {
+    if (!payload || !payload.sourceId || !model.sourceId) {
+      return true;
+    }
+    return payload.sourceId === model.sourceId;
+  }
+
   api.on("dl:snapshot", adoptSnapshot);
   api.on("dl:settings", applySettings);
   api.on("dl:connection", function (info) {
@@ -430,6 +438,9 @@
     renderList();
   });
   api.on("dl:state", function (state) {
+    if (!fromOwnSource(state)) {
+      return;
+    }
     var previous = (model.state && model.state.track) || {};
     model.state = state;
     model.sourceAlive = true;
@@ -438,10 +449,16 @@
     }
   });
   api.on("dl:lines", function (payload) {
+    if (!fromOwnSource(payload)) {
+      return;
+    }
     model.lines = payload.lines || [];
     renderList();
   });
   api.on("dl:timeSync", function (sync) {
+    if (!fromOwnSource(sync)) {
+      return;
+    }
     model.sync = sync;
   });
 

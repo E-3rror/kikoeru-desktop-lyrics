@@ -9,6 +9,10 @@
 (function () {
   var api = window.desktopLyrics;
 
+  /** 与主进程 active-source.js 一致: 超过这么久没收到状态, 「播放中」按暂停处理, 也不再外推时间 */
+  var PLAYING_STALE_MS = 3000;
+  var TOAST_MS = 2500;
+
   var els = {
     body: document.body,
     root: document.getElementById("root"),
@@ -18,6 +22,7 @@
     bar: document.getElementById("bar"),
     unlock: document.getElementById("unlock"),
     playBtn: document.getElementById("playBtn"),
+    toast: document.getElementById("toast"),
   };
   var currentStroke = els.current.querySelector(".stroke");
   var currentFill = els.current.querySelector(".fill");
@@ -25,8 +30,11 @@
   var nextFill = els.next.querySelector(".fill");
 
   var model = {
+    sourceId: null,
     lines: [],
+    linesHash: "",
     state: null,
+    stateAt: 0,
     sync: null,
     settings: null,
     connected: false,
@@ -34,13 +42,27 @@
     lastNextText: null,
     fontScale: 1,
     lastContentSize: null,
+    toastTimer: null,
   };
 
   // ------------------------------------------------------------------ 时间
 
+  /** 状态是否新鲜: 播放中的网页端每 ≤500ms 推一次, 3s 没消息就不该再当它在播放 */
+  function stateFresh() {
+    return Date.now() - (model.stateAt || 0) <= PLAYING_STALE_MS;
+  }
+
+  function isPlaying() {
+    return Boolean(model.state && model.state.playing && stateFresh());
+  }
+
   function playbackSeconds() {
     if (model.sync) {
-      var elapsed = model.sync.playing ? (Date.now() - model.sync.at) / 1000 : 0;
+      var elapsed = 0;
+      if (model.sync.playing) {
+        // 锚点太旧就停在最多 3s 处, 不再无限外推到歌词末尾
+        elapsed = Math.min((Date.now() - model.sync.at) / 1000, PLAYING_STALE_MS / 1000);
+      }
       return model.sync.currentTime + elapsed;
     }
     return model.state ? model.state.currentTime || 0 : 0;
@@ -200,6 +222,12 @@
       renderIdle("等待 Kikoeru 网页端…");
       return;
     }
+    // 歌词与曲目不匹配 = 其中一方还没同步过来（切歌瞬间）, 不要把上一曲的词套在这一曲上
+    var trackHash = model.state.track && model.state.track.hash;
+    if (model.linesHash && trackHash && model.linesHash !== trackHash) {
+      renderIdle("歌词同步中…");
+      return;
+    }
     if (!model.lines.length) {
       renderIdle(
         model.state.track && model.state.track.title
@@ -239,15 +267,42 @@
       progress = Math.max(0, Math.min(100, progress));
     }
     els.current.style.setProperty("--progress", progress.toFixed(2) + "%");
-    els.playBtn.textContent = model.state.playing ? "⏸" : "▶";
+    els.playBtn.textContent = isPlaying() ? "⏸" : "▶";
   }
 
   // ------------------------------------------------------------------ 交互
 
+  /** 命令失败不再静默: 「网页端未连接」「命令超时」都要让用户看见, 否则像按钮坏了 */
+  function showToast(text) {
+    if (!els.toast) {
+      return;
+    }
+    els.toast.textContent = text;
+    els.toast.classList.add("show");
+    clearTimeout(model.toastTimer);
+    model.toastTimer = setTimeout(function () {
+      els.toast.classList.remove("show");
+    }, TOAST_MS);
+  }
+
+  function runCommand(command) {
+    return api.command(command).then(
+      function (res) {
+        if (res && res.result === false) {
+          showToast(res.reason || "网页端没有响应");
+        }
+        return res;
+      },
+      function (err) {
+        showToast((err && err.message) || "命令发送失败");
+      }
+    );
+  }
+
   var ACTIONS = {
-    prev: function () { api.command({ type: "previous" }); },
-    next: function () { api.command({ type: "next" }); },
-    toggle: function () { api.command({ type: "toggle" }); },
+    prev: function () { runCommand({ type: "previous" }); },
+    next: function () { runCommand({ type: "next" }); },
+    toggle: function () { runCommand({ type: "toggle" }); },
     "font-up": function () { changeFont(2); },
     "font-down": function () { changeFont(-2); },
     lock: function () { api.setLock(true); },
@@ -297,13 +352,32 @@
 
   // ------------------------------------------------------------------ 数据
 
+  /**
+   * 主进程只转发活跃源的消息, 但活跃源切换与消息转发之间仍可能交错;
+   * 这里再按快照里记下的 sourceId 过滤一道, 别人的 state/lines 一律不收.
+   * 没带 sourceId 的消息（旧版脚本）照旧接受.
+   */
+  function fromCurrentSource(payload) {
+    if (!payload || !payload.sourceId || !model.sourceId) {
+      return true;
+    }
+    return payload.sourceId === model.sourceId;
+  }
+
   function adoptSnapshot(snap) {
     if (!snap) {
       return;
     }
+    if (snap.sourceId !== model.sourceId) {
+      model.lastText = null;
+      model.lastNextText = null;
+    }
+    model.sourceId = snap.sourceId || null;
     model.connected = Boolean(snap.connected);
     model.state = snap.state || null;
+    model.stateAt = snap.stateAt || (snap.state ? Date.now() : 0);
     model.lines = (snap.lines || []).filter(function (l) { return l && !l.deleted; });
+    model.linesHash = snap.linesHash || "";
     model.sync = snap.timeSync || null;
     applySettings(snap.settings);
   }
@@ -314,15 +388,30 @@
     model.connected = Boolean(info && info.connected);
   });
   api.on("dl:state", function (state) {
+    if (!fromCurrentSource(state)) {
+      return;
+    }
     model.state = state;
+    model.stateAt = Date.now();
   });
   api.on("dl:lines", function (payload) {
+    if (!fromCurrentSource(payload)) {
+      return;
+    }
     model.lines = (payload.lines || []).filter(function (l) { return l && !l.deleted; });
+    model.linesHash = typeof payload.hash === "string" ? payload.hash : "";
     model.lastText = null;
     model.lastNextText = null;
   });
   api.on("dl:timeSync", function (sync) {
+    if (!fromCurrentSource(sync)) {
+      return;
+    }
     model.sync = sync;
+    model.stateAt = Date.now();
+    if (model.state) {
+      model.state.playing = sync.playing;
+    }
   });
   api.on("lock-changed", function (locked) {
     if (model.settings) {

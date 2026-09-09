@@ -4,10 +4,10 @@
 
 目录中包含两份脚本，共用同一个 Bridge 协议和同一个桌面端：
 
-| 脚本                              | 站点     | `@match`                                       | 歌词来源                                  | 歌词写入 |
-| --------------------------------- | -------- | ---------------------------------------------- | ----------------------------------------- | -------- |
-| `kikoeru-desktop-lyrics.user.js`  | Kikoeru  | `http://127.0.0.1:8888/*`                      | 旁路包装页面 `fetch`，观察 `*-lrc` 接口   | 支持     |
-| `asmr-one-desktop-lyrics.user.js` | ASMR.ONE | `https://asmr.one/*`、`https://www.asmr.one/*` | 直接读取页面 Vuex 的 `AudioPlayer` 模块   | 不支持   |
+| 脚本                              | 站点     | `@match`                                       | 歌词来源                                      | 歌词写入 |
+| --------------------------------- | -------- | ---------------------------------------------- | --------------------------------------------- | -------- |
+| `kikoeru-desktop-lyrics.user.js`  | Kikoeru  | `http://127.0.0.1:8888/*`                      | 读取页面 Vuex `AudioPlayer.lyricLines`        | 支持     |
+| `asmr-one-desktop-lyrics.user.js` | ASMR.ONE | `https://asmr.one/*`、`https://www.asmr.one/*` | 直接读取页面 Vuex 的 `AudioPlayer` 模块       | 不支持   |
 
 两份脚本的 `localStorage` / `sessionStorage` 键名互相独立（`kikoeru-desktop-lyrics-*` 与 `asmr-one-desktop-lyrics-*`），可以同时安装，各自配置一次 Bridge，各标签页生成独立 `sourceId`。
 
@@ -25,11 +25,31 @@
 
 Electron Bridge 仅绑定回环地址，请求使用可选 secret 鉴权；Bridge 的 CORS 会回显请求来源，因此 HTTPS 页面（ASMR.ONE）同样可以访问回环地址上的 Bridge。命令通过 SSE (`/events`) 下发，状态、歌词和命令结果通过 `POST` 回传。
 
-歌词选择、获取和保存命令均带 `requestId`，超时或站点返回错误会明确反馈给选择窗口。多标签页分别对应不同 source，悬浮歌词使用当前正在播放的 active source。
+### 协议 v2
+
+当前脚本（Kikoeru 2.1.0、ASMR.ONE 1.1.0）实现协议 v2，桌面端 `/info` 返回 `protocol: 2`：
+
+- 每条上报带 `epoch`（本次页面加载的实例标识）与递增 `seq`，桌面端丢弃序号倒退的消息；`/events` 连接同样携带 `epoch`。
+- `/state` 至少每 2 秒推一次；`/source` 心跳附带 `playing`、`hash`、`hidden`；`/lines` 附带当前曲目 `hash`、`workId`、`trackIndex`。
+- SSE 建立、收到 `requestSnapshot` 命令、页面从后台回到前台时，脚本都会重发完整的 source、state 和 lines。
+- 桌面端每 10 秒下发 `ping` 事件，脚本 30 秒没收到会主动重连。
+- 页面卸载时的 `closed` 用 `navigator.sendBeacon` 发送，secret 走 `?secret=` 查询参数。
+- 每个标签页通过 `localStorage` 心跳锁与 `BroadcastChannel` 保证 `sourceId` 唯一，复制标签页会得到新的 id，刷新页面则保留原 id。
+
+旧版脚本（不带 `epoch`/`seq`）仍可连接，但桌面端重启或连接中断后可能需要刷新页面。
+
+歌词选择、获取和保存命令均带 `requestId`，超时或站点返回错误会明确反馈给选择窗口。多标签页分别对应不同 source，悬浮歌词跟随正在播放的 source，多路同时播放时取最近开始播放的一路。
 
 ### Kikoeru 适配
 
-Userscript 通过页面自身的 `fetch`、cookie 和登录身份调用现有 `/api/media/check-lrc`、`query-lrc`、`fetch-lrc`、`save-lrc` 接口，Electron 不保存或转发 Kikoeru JWT。支持完整的歌词文件列表、切换和保存流程。
+脚本直接读取 `#q-app` 的 Vuex store（kikoeru-express 0.6.x 自带前端，Vue 2 + Quasar）：
+
+- `state.AudioPlayer.playing / currentTime / duration / lyricLines / lyricOffsetSeconds / playWorkId / queueIndex`
+- getter `AudioPlayer/currentPlayingFile`（`hash` 形如 `作品ID/音轨序号`，以及 `title`、`subtitle`、`workTitle`）
+
+播放控制通过 `commit` 页面自己的 mutation（`AudioPlayer/TOGGLE_PLAYING`、`PLAY`、`PAUSE`、`SET_NEW_CURRENT_TIME`、`NEXT_TRACK`、`PREVIOUS_TRACK`）完成，与页面按钮走同一条路；歌词编辑通过 `AudioPlayer/SET_LYRIC_LINES` 写回 store，页面与桌面端看到同一份歌词。歌词文件列表、切换与保存使用页面登录身份调用 `/api/media/query-lrc`、`fetch-lrc`、`save-lrc`，Electron 不保存或转发 Kikoeru JWT。
+
+如果 Kikoeru 前端结构发生变化（store 模块或字段改名），需要同步更新这些读取逻辑。
 
 ### ASMR.ONE 适配
 

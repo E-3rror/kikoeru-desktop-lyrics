@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ASMR.ONE Desktop Lyrics
 // @namespace    asmr-one-desktop-lyrics
-// @version      1.0.0
+// @version      1.1.0
 // @description  将 ASMR.ONE 播放器状态和歌词同步到 Electron 桌面歌词
 // @match        https://asmr.one/*
 // @match        https://www.asmr.one/*
@@ -18,16 +18,96 @@
 
   var BRIDGE_KEY = "asmr-one-desktop-lyrics-bridge"
   var SOURCE_KEY = "asmr-one-desktop-lyrics-source-id"
+  var LOCK_PREFIX = "asmr-one-desktop-lyrics-lock:"
+  var CHANNEL_NAME = "asmr-one-desktop-lyrics"
+  var PROTOCOL_VERSION = 2
+  /** 状态即使没变化也至少每隔这么久推一次, 用来纠正丢失的暂停/播放 */
+  var STATE_REFRESH_MS = 2000
+  /** 服务端每 10s 发一次 ping, 超过这么久没收到就当连接半开 */
+  var PING_TIMEOUT_MS = 30000
+  var LOCK_TTL_MS = 6000
+  var LOCK_BEAT_MS = 2000
+  var CLAIM_WAIT_MS = 150
 
-  var sourceId = sessionStorage.getItem(SOURCE_KEY)
+  // 每次页面加载一个 epoch + 递增 seq: 桌面端据此丢弃乱序消息与旧实例迟到的 closed
+  var epoch = Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8)
+  var seq = 0
+  var sourceId = ""
 
-  if (!sourceId) {
-    sourceId =
-      crypto && crypto.randomUUID
-        ? crypto.randomUUID()
-        : String(Date.now()) + Math.random().toString(16).slice(2)
+  function newSourceId() {
+    return crypto && crypto.randomUUID
+      ? crypto.randomUUID()
+      : String(Date.now()) + Math.random().toString(16).slice(2)
+  }
 
-    sessionStorage.setItem(SOURCE_KEY, sourceId)
+  function readLock(id) {
+    try {
+      return JSON.parse(localStorage.getItem(LOCK_PREFIX + id) || "null")
+    } catch (_err) {
+      return null
+    }
+  }
+
+  function writeLock() {
+    if (!sourceId) return
+    try {
+      localStorage.setItem(LOCK_PREFIX + sourceId, JSON.stringify({ epoch: epoch, at: Date.now() }))
+    } catch (_err) {}
+  }
+
+  function clearLock() {
+    if (!sourceId) return
+    try {
+      var lock = readLock(sourceId)
+      if (lock && lock.epoch === epoch) localStorage.removeItem(LOCK_PREFIX + sourceId)
+    } catch (_err) {}
+  }
+
+  var channel = null
+  try {
+    channel = typeof BroadcastChannel === "function" ? new BroadcastChannel(CHANNEL_NAME) : null
+  } catch (_err) {
+    channel = null
+  }
+
+  /**
+   * 「复制标签页」会把 sessionStorage 一起复制, 两个页面就会共用同一个 sourceId.
+   * 启动时先看 localStorage 心跳锁, 再通过 BroadcastChannel 问一声, 有人应答就换新 id.
+   * 刷新页面时旧实例在 pagehide 清锁, 因此刷新不会换 id.
+   */
+  function claimSourceId() {
+    var candidate = sessionStorage.getItem(SOURCE_KEY) || ""
+    var lock = candidate ? readLock(candidate) : null
+    if (!candidate || (lock && lock.epoch !== epoch && Date.now() - lock.at < LOCK_TTL_MS)) {
+      candidate = newSourceId()
+    }
+    return new Promise(function (resolve) {
+      if (!channel) return resolve(candidate)
+      var taken = false
+      var onMessage = function (event) {
+        var msg = event.data || {}
+        if (msg.type === "taken" && msg.sourceId === candidate && msg.epoch !== epoch) taken = true
+      }
+      channel.addEventListener("message", onMessage)
+      channel.postMessage({ type: "claim", sourceId: candidate, epoch: epoch })
+      setTimeout(function () {
+        channel.removeEventListener("message", onMessage)
+        resolve(taken ? newSourceId() : candidate)
+      }, CLAIM_WAIT_MS)
+    }).then(function (id) {
+      sourceId = id
+      sessionStorage.setItem(SOURCE_KEY, id)
+      writeLock()
+      if (channel) {
+        channel.addEventListener("message", function (event) {
+          var msg = event.data || {}
+          if (msg.type === "claim" && msg.sourceId === sourceId && msg.epoch !== epoch) {
+            channel.postMessage({ type: "taken", sourceId: sourceId, epoch: epoch })
+          }
+        })
+      }
+      return id
+    })
   }
 
   var config = null
@@ -67,9 +147,12 @@
 
   var eventSource = null
   var reconnectTimer = null
+  var connected = false
+  var lastPingAt = 0
 
   var audio = null
   var lastState = ""
+  var lastStateAt = 0
   var lastLines = ""
   var linesRev = 0
   var lastTrack = ""
@@ -152,7 +235,8 @@
   }
 
   function statePayload() {
-    audio = audio || findAudio()
+    // 元素可能被替换（切换音视频源）, 每次重新找而不是复用缓存
+    audio = findAudio()
 
     var t = track()
 
@@ -173,10 +257,12 @@
       at: Date.now(),
 
       track: t,
+      hash: t.hash,
       workId: t.workId,
       trackIndex: t.trackIndex,
 
       title: document.title,
+      hidden: Boolean(document.hidden),
 
       lyricOffsetSeconds: 0,
       currentLyricIndex: currentLineIndex(),
@@ -267,10 +353,38 @@
   }
 
   function post(path, data) {
+    if (!config || !config.url || !sourceId) return Promise.resolve()
+    seq += 1
     return request(
       path,
-      Object.assign({ sourceId: sourceId }, data || {}),
+      Object.assign(
+        { sourceId: sourceId, epoch: epoch, seq: seq, protocol: PROTOCOL_VERSION },
+        data || {},
+      ),
     ).catch(function () {})
+  }
+
+  /** 卸载阶段的普通请求经常发不出去, closed 用 sendBeacon 发; Beacon 只能发简单请求, secret 走 query */
+  function postClosed() {
+    if (!config || !config.url || !sourceId) return
+    seq += 1
+    var body = JSON.stringify({
+      sourceId: sourceId,
+      epoch: epoch,
+      seq: seq,
+      protocol: PROTOCOL_VERSION,
+      closed: true,
+    })
+    var sent = false
+    try {
+      if (navigator.sendBeacon) {
+        sent = navigator.sendBeacon(
+          config.url + "/source?secret=" + encodeURIComponent(config.secret || ""),
+          body,
+        )
+      }
+    } catch (_err) {}
+    if (!sent) request("/source", JSON.parse(body)).catch(function () {})
   }
 
   function pushSource() {
@@ -279,8 +393,11 @@
     post("/source", {
       title: document.title,
       workTitle: t.subtitle,
+      hash: t.hash,
       workId: t.workId,
       trackIndex: t.trackIndex,
+      playing: Boolean(audio && !audio.paused && !audio.ended),
+      hidden: Boolean(document.hidden),
       url: location.href,
       site: "asmr.one",
     })
@@ -299,11 +416,13 @@
       state.track.trackIndex,
     ])
 
-    if (!force && signature === lastState) {
+    var now = Date.now()
+    if (!force && signature === lastState && now - lastStateAt < STATE_REFRESH_MS) {
       return
     }
 
     lastState = signature
+    lastStateAt = now
 
     post("/state", Object.assign({ kind: "state" }, state))
 
@@ -314,7 +433,8 @@
 
   function pushLines(force) {
     var data = lines()
-    var signature = JSON.stringify(data)
+    var t = track()
+    var signature = t.hash + "|" + JSON.stringify(data)
 
     if (!force && signature === lastLines) {
       return
@@ -327,8 +447,18 @@
       kind: "lines",
       lines: data,
       linesRev: linesRev,
+      hash: t.hash,
+      workId: t.workId,
+      trackIndex: t.trackIndex,
       currentLineNumber: currentLineIndex(),
     })
+  }
+
+  /** 连接建立 / 被索要快照 / 页面回到前台: 无条件重发完整现场 */
+  function pushEverything() {
+    pushSource()
+    pushState(true)
+    pushLines(true)
   }
 
   function result(command, ok, data, error) {
@@ -454,9 +584,7 @@
           break
 
         case "requestSnapshot":
-          pushSource()
-          pushState(true)
-          pushLines(true)
+          pushEverything()
 
           result(
             command,
@@ -471,6 +599,11 @@
 
         case "setLyricLines":
           pushLines(true)
+          result(command, true, null, "")
+          break
+
+        case "windowState":
+          // 桌面端窗口开关的通知, 只需确认收到
           result(command, true, null, "")
           break
 
@@ -503,11 +636,7 @@
       : ""
   }
 
-  function connect() {
-    if (!config || !config.url) {
-      return
-    }
-
+  function closeEventSource() {
     if (eventSource) {
       try {
         eventSource.close()
@@ -516,25 +645,49 @@
       eventSource = null
     }
 
+    connected = false
+  }
+
+  function scheduleReconnect() {
+    clearTimeout(reconnectTimer)
+    reconnectTimer = setTimeout(connect, 1500)
+  }
+
+  function connect() {
+    if (!config || !config.url) {
+      return
+    }
+
+    clearTimeout(reconnectTimer)
+    closeEventSource()
+
     var url =
       config.url +
       "/events?sourceId=" +
       encodeURIComponent(sourceId) +
+      "&epoch=" +
+      encodeURIComponent(epoch) +
       "&secret=" +
       encodeURIComponent(config.secret || "")
 
     try {
       eventSource = new EventSource(url)
     } catch (_err) {
-      reconnectTimer = setTimeout(connect, 1500)
+      scheduleReconnect()
       return
     }
 
+    lastPingAt = Date.now()
+
     eventSource.onopen = function () {
-      pushSource()
-      pushState(true)
-      pushLines(true)
+      connected = true
+      lastPingAt = Date.now()
+      pushEverything()
     }
+
+    eventSource.addEventListener("ping", function () {
+      lastPingAt = Date.now()
+    })
 
     eventSource.addEventListener("command", function (event) {
       try {
@@ -543,16 +696,8 @@
     })
 
     eventSource.onerror = function () {
-      if (eventSource) {
-        try {
-          eventSource.close()
-        } catch (_err) {}
-
-        eventSource = null
-      }
-
-      clearTimeout(reconnectTimer)
-      reconnectTimer = setTimeout(connect, 1500)
+      closeEventSource()
+      scheduleReconnect()
     }
   }
 
@@ -630,23 +775,33 @@
 
     // 播放中的高频时间同步。
     setInterval(function () {
-      if (audio && !audio.paused && !audio.ended) {
+      if (connected && audio && !audio.paused && !audio.ended) {
         post("/timeSync", Object.assign({ kind: "timeSync" }, statePayload()))
       }
     }, 500)
+
+    // 看门狗: 服务端 ping 断了就主动重连, 不等 EventSource 自己发现
+    setInterval(function () {
+      if (eventSource && Date.now() - lastPingAt > PING_TIMEOUT_MS) {
+        connect()
+      }
+    }, 5000)
+
+    // sourceId 占用锁的心跳, 让复制出来的标签页知道这个 id 有人在用
+    setInterval(writeLock, LOCK_BEAT_MS)
+
+    // 后台标签页的定时器被 Chrome 节流, 回到前台时立刻补一次完整现场
+    document.addEventListener("visibilitychange", function () {
+      writeLock()
+      if (connected) pushEverything()
+    })
   }
 
-  start()
+  claimSourceId().then(start)
 
-  window.addEventListener("beforeunload", function () {
-    post("/source", {
-      closed: true,
-    })
-
-    if (eventSource) {
-      try {
-        eventSource.close()
-      } catch (_err) {}
-    }
+  window.addEventListener("pagehide", function () {
+    clearLock()
+    postClosed()
+    closeEventSource()
   })
 })()

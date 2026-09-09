@@ -15,6 +15,8 @@ const {
   ipcMain,
   globalShortcut,
   nativeImage,
+  dialog,
+  clipboard,
 } = require("electron");
 const settings = require("./settings");
 const bridge = require("./bridge-client");
@@ -30,7 +32,7 @@ if (!gotLock) {
   app.quit();
 } else {
   app.on("second-instance", () => {
-    windows.showLyrics();
+    showLyricsWindow();
   });
   app.whenReady().then(bootstrap);
 }
@@ -43,6 +45,16 @@ function bootstrap() {
   wireBridge();
   registerShortcuts();
   bridge.start();
+}
+
+/**
+ * 显示悬浮歌词的唯一入口: 隐藏期间渲染层的 rAF 停摆, 网页端也可能已经过期重连过,
+ * 所以显示时同步推一份主进程现场, 并向活跃源要一次完整快照.
+ */
+function showLyricsWindow() {
+  windows.showLyrics();
+  pushLyricsSnapshot();
+  bridge.requestSnapshot();
 }
 
 // -------------------------------------------------------------------- 托盘
@@ -78,7 +90,7 @@ function buildTrayMenu() {
         if (windows.isLyricsVisible()) {
           windows.hideLyrics();
         } else {
-          windows.showLyrics();
+          showLyricsWindow();
         }
         refreshTray();
       },
@@ -96,6 +108,7 @@ function buildTrayMenu() {
     { type: "separator" },
     { label: "歌词选择", submenu: selectSubmenu() },
     { label: "Bridge 设置", click: () => windows.showBridgeSettings() },
+    { label: "诊断信息", click: () => showDiagnostics() },
     { type: "separator" },
     {
       label: bridge.connected ? "本地 Bridge 已启动" : "本地 Bridge 未启动（点击重试）",
@@ -122,6 +135,28 @@ function refreshTray() {
   }
 }
 
+/** 多开排查用: 列出每一路网页端的连接、序号、播放与歌词状态, 可一键复制 */
+function showDiagnostics() {
+  const detail = bridge.diagnostics();
+  dialog
+    .showMessageBox({
+      type: "info",
+      title: "桌面歌词诊断信息",
+      message: "Bridge 与网页端连接状态",
+      detail,
+      buttons: ["复制", "关闭"],
+      defaultId: 1,
+      cancelId: 1,
+      noLink: true,
+    })
+    .then((result) => {
+      if (result.response === 0) {
+        clipboard.writeText(detail);
+      }
+    })
+    .catch((err) => console.warn("[main] 诊断对话框失败", err));
+}
+
 function createTray() {
   tray = new Tray(trayIcon());
   tray.setToolTip("Kikoeru 桌面歌词");
@@ -130,7 +165,7 @@ function createTray() {
     if (windows.isLyricsVisible()) {
       windows.hideLyrics();
     } else {
-      windows.showLyrics();
+      showLyricsWindow();
     }
     refreshTray();
   });
@@ -154,8 +189,10 @@ function lyricsSnapshot() {
   return {
     sourceId: active ? active.sourceId : null,
     state: active ? active.state : null,
+    stateAt: active ? active.lastStateAt : 0,
     lines: active ? active.lines : [],
     linesRev: active ? active.linesRev : -1,
+    linesHash: active ? active.linesHash : "",
     timeSync: active ? active.timeSync : null,
     connected: bridge.connected,
     settings: settings.load(),
@@ -169,8 +206,10 @@ function selectSnapshot(sourceId) {
   return {
     sourceId,
     state: slot ? slot.state : null,
+    stateAt: slot ? slot.lastStateAt : 0,
     lines: slot ? slot.lines : [],
     linesRev: slot ? slot.linesRev : -1,
+    linesHash: slot ? slot.linesHash : "",
     timeSync: slot ? slot.timeSync : null,
     connected: bridge.connected,
     sourceAlive: Boolean(slot),
@@ -246,7 +285,7 @@ function wireBridge() {
     }
     if (command.window === "lyrics") {
       if (command.type === "openWindow") {
-        windows.showLyrics();
+        showLyricsWindow();
       } else if (command.type === "closeWindow") {
         windows.hideLyrics();
       }

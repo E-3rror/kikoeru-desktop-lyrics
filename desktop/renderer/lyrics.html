@@ -104,11 +104,26 @@
   body.locked #unlock { display: flex; }
   body.locked #unlock:hover { background: rgba(156, 39, 176, 0.9); }
   body.locked #root { background: transparent; }
+
+  /* 命令失败等短暂提示: 顶部居中, 2.5s 后淡出 */
+  #toast {
+    position: absolute; left: 50%; top: 6px;
+    transform: translateX(-50%);
+    max-width: 90%;
+    padding: 4px 12px; border-radius: 12px;
+    background: rgba(24, 24, 28, 0.85); color: #ffd54f;
+    font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    opacity: 0; pointer-events: none;
+    transition: opacity 0.18s ease;
+    -webkit-app-region: no-drag;
+  }
+  #toast.show { opacity: 1; }
 </style>
 </head>
 <body>
   <div id="root">
     <div id="hint">等待 Kikoeru 网页端…</div>
+    <div id="toast"></div>
     <div class="line" id="current"><span class="stroke"></span><span class="fill"></span></div>
     <div class="line" id="next"><span class="stroke"></span><span class="fill"></span></div>
     <div id="unlock" title="解锁（Ctrl+Alt+L）">🔓</div>
